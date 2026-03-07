@@ -1,0 +1,87 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Oracle Drift Demo</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 24px; }
+    h1, h2 { color: #1f4e79; }
+    .cards { display: flex; gap: 16px; margin-bottom: 24px; }
+    .card { border: 1px solid #ccc; border-radius: 8px; padding: 16px; min-width: 180px; }
+    table { border-collapse: collapse; width: 100%; margin-bottom: 24px; }
+    th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+    th { background: #f5f5f5; }
+    .drift { color: #b22222; font-weight: bold; }
+    .ok { color: #2d7d2d; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <h1>Oracle Drift Demo Dashboard</h1>
+
+  <div class="cards">
+    <div class="card"><strong>Snapshots</strong><br>{{ summary.snapshot_count }}</div>
+    <div class="card"><strong>Compares</strong><br>{{ summary.compare_count }}</div>
+    <div class="card"><strong>Comparisons with drift</strong><br>{{ summary.open_drift_count }}</div>
+  </div>
+
+  <h2>Latest Comparisons</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Host</th>
+        <th>Pre</th>
+        <th>Post</th>
+        <th>Missing in post</th>
+        <th>New in post</th>
+        <th>Status</th>
+        <th>Created</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in latest_compares %}
+      <tr>
+        <td>{{ row['id'] }}</td>
+        <td>{{ row['host'] }}</td>
+        <td>{{ row['pre_label'] }}</td>
+        <td>{{ row['post_label'] }}</td>
+        <td>{{ row['missing_in_post_count'] }}</td>
+        <td>{{ row['new_in_post_count'] }}</td>
+        <td>
+          {% if row['missing_in_post_count'] > 0 or row['new_in_post_count'] > 0 %}
+            <span class="drift">Drift</span>
+          {% else %}
+            <span class="ok">OK</span>
+          {% endif %}
+        </td>
+        <td>{{ row['created_at'] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Latest Snapshots</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Host</th>
+        <th>Label</th>
+        <th>Captured at</th>
+        <th>Stored at</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in latest_snapshots %}
+      <tr>
+        <td>{{ row['id'] }}</td>
+        <td>{{ row['host'] }}</td>
+        <td>{{ row['label'] }}</td>
+        <td>{{ row['captured_at'] }}</td>
+        <td>{{ row['created_at'] }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</body>
+</html>
