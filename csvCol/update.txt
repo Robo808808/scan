@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Run one trusted Oracle SELECT using SQL*Plus and upload its CSV output.
+# Requires Bash, Oracle SQL*Plus 12.2+ (e.g. 19c), curl, and a configured connection.
+set -euo pipefail
+umask 077
+
+usage() {
+    cat <<'EOF'
+Usage:
+  collect_upload.sh --type TYPE --mode snapshot|historical \
+    --sql 'SELECT ...' [--url https://api.example.com] [--connect /@COLLECTOR]
+    [--source-id server01_PROD01]
+
+Environment:
+  CSV_API_URL       Base API URL (default: http://localhost:8000)
+  ORACLE_CONNECT   SQL*Plus connection (default: /); use OS auth or Oracle Wallet.
+  ORACLE_HOME      Used to locate sqlplus if set.
+  ORACLE_SID       Required for automatic source ID (local database).
+
+Source ID defaults to hostname shortname + "_" + ORACLE_SID shortname.
+For remote connections, use --source-id with the actual database host/SID.
+Snapshot replaces only rows for TYPE and SOURCE ID. Historical appends.
+Use only trusted, single SELECT queries (or SELECT with a WITH clause).
+EOF
+}
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+api_url=${CSV_API_URL:-http://localhost:8000}
+connection=${ORACLE_CONNECT:-/}
+upload_type=''
+mode=''
+query=''
+source_id=''
+
+while (( $# )); do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --type|--mode|--sql|--url|--connect|--source-id)
+            (( $# >= 2 )) || die "Missing value for $1"
+            case "$1" in
+                --type) upload_type=$2 ;;
+                --mode) mode=$2 ;;
+                --sql) query=$2 ;;
+                --url) api_url=$2 ;;
+                --connect) connection=$2 ;;
+                --source-id) source_id=$2 ;;
+            esac
+            shift 2 ;;
+        *) die "Unknown argument: $1" ;;
+    esac
+done
+
+[[ "$upload_type" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] ||
+    die "A valid --type is required."
+[[ "$mode" == snapshot || "$mode" == historical ]] ||
+    die "--mode must be snapshot or historical."
+[[ -n "$connection" && "$connection" != -* ]] || die "Invalid connection."
+[[ "$api_url" =~ ^https?://[^[:space:]]+$ ]] || die "Invalid API URL."
+
+# Local collector: strip domain suffixes and preserve Oracle SID case.
+# An explicit override is necessary when this host/SID is not the SQL target.
+if [[ -z "$source_id" ]]; then
+    [[ -n "${ORACLE_SID:-}" ]] || die "Set ORACLE_SID or pass --source-id."
+    server=$(hostname -s) || die "Unable to determine server shortname."
+    server=${server%%.*}
+    sid=${ORACLE_SID%%.*}
+    source_id="${server,,}_${sid}"
+fi
+source_pattern='^([A-Za-z0-9][A-Za-z0-9-]{0,62})_([A-Za-z0-9][A-Za-z0-9_#$-]{0,63})$'
+[[ "$source_id" =~ $source_pattern ]] ||
+    die "Source ID must be hostname_SID, with short names and no domain."
+source_id="${BASH_REMATCH[1],,}_${BASH_REMATCH[2]}"
+
+# Trim trailing whitespace and one optional terminator. The query is data here,
+# not shell code: never use eval. This check is not a SQL security boundary.
+query="${query%"${query##*[![:space:]]}"}"
+query="${query%;}"
+shopt -s nocasematch
+[[ "$query" =~ ^[[:space:]]*(SELECT|WITH)[[:space:]] ]] ||
+    die "--sql must start with SELECT or WITH."
+shopt -u nocasematch
+
+if [[ -n "${ORACLE_HOME:-}" ]]; then
+    sqlplus="$ORACLE_HOME/bin/sqlplus"
+else
+    sqlplus=sqlplus
+fi
+command -v "$sqlplus" >/dev/null 2>&1 || die "SQL*Plus not found."
+command -v curl >/dev/null 2>&1 || die "curl not found."
+
+workdir=$(mktemp -d)
+trap 'rm -rf -- "$workdir"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+csv_file="$workdir/${upload_type}.csv"
+sql_file="$workdir/collect.sql"
+log_file="$workdir/sqlplus.log"
+
+# Make Oracle client output UTF-8. Preserve the configured language/territory
+# when supplied; otherwise choose an explicit default.
+NLS_LANG=${NLS_LANG:-AMERICAN_AMERICA}
+export NLS_LANG="${NLS_LANG%%.*}"
+export NLS_LANG="${NLS_LANG:-AMERICAN_AMERICA}.AL32UTF8"
+
+# SQL*Plus CSV markup handles delimiters, quoting and escaping.
+# WHENEVER catches Oracle and OS errors; the log check catches SQL*Plus errors.
+cat > "$sql_file" <<EOF
+WHENEVER OSERROR EXIT FAILURE ROLLBACK
+WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+SET ECHO OFF
+SET VERIFY OFF
+SET FEEDBACK OFF
+SET HEADING ON
+SET DEFINE OFF
+SET SQLBLANKLINES ON
+SET TERMOUT OFF
+SET MARKUP CSV ON DELIMITER , QUOTE ON
+SPOOL "$csv_file" REPLACE
+$query;
+SPOOL OFF
+SET TERMOUT ON
+PROMPT COLLECTION_COMPLETE
+EXIT SUCCESS ROLLBACK
+EOF
+
+if ! "$sqlplus" -L -s "$connection" @"$sql_file" >"$log_file" 2>&1 </dev/null; then
+    cat "$log_file" >&2
+    die "Oracle query failed; nothing uploaded."
+fi
+
+if grep -Eq '^[[:space:]]*(SP2-|ORA-|TNS-|ERROR:)' "$log_file" ||
+   ! grep -qx 'COLLECTION_COMPLETE' "$log_file"; then
+    cat "$log_file" >&2
+    die "SQL*Plus did not complete cleanly; nothing uploaded."
+fi
+
+# SQL*Plus may not emit column headers for zero rows. Fail closed rather
+# than clear a snapshot accidentally. A header-only CSV can be uploaded
+# explicitly to /state to intentionally clear a collection.
+[[ -s "$csv_file" ]] && grep -q '[^[:space:]]' "$csv_file" ||
+    die "No CSV headers/output produced; nothing uploaded."
+if grep -Eq '^[[:space:]]*(SP2-|ORA-|TNS-|ERROR:)' "$csv_file"; then
+    die "SQL*Plus error detected in CSV output; nothing uploaded."
+fi
+
+# Do not retry POST automatically: historical uploads are not idempotent.
+curl --silent --show-error --fail \
+    --connect-timeout 15 --max-time 300 \
+    --form-string "upload_type=$upload_type" \
+    --form-string "mode=$mode" \
+    --form-string "source_id=$source_id" \
+    --form "file=@$csv_file;type=text/csv" \
+    "${api_url%/}/state"
+printf '\n'
