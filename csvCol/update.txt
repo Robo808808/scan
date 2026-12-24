@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run one trusted Oracle SELECT using SQL*Plus and upload its CSV output.
-# Requires Bash, Oracle SQL*Plus 12.2+ (e.g. 19c), curl, and a configured connection.
+# Run one trusted Oracle SELECT on every eligible local database in oratab.
+# Requires Bash 4+, SQL*Plus 12.2+ (e.g. 19c), curl and GNU timeout.
 set -euo pipefail
 umask 077
 
@@ -8,43 +8,54 @@ usage() {
     cat <<'EOF'
 Usage:
   collect_upload.sh --type TYPE --mode snapshot|historical \
-    --sql 'SELECT ...' [--url https://api.example.com] [--connect /@COLLECTOR]
-    [--source-id server01_PROD01]
+    --sql 'SELECT ...' [--url https://api.example.com] [--oratab /etc/oratab]
 
 Environment:
-  CSV_API_URL       Base API URL (default: http://localhost:8000)
-  ORACLE_CONNECT   SQL*Plus connection (default: /); use OS auth or Oracle Wallet.
-  ORACLE_HOME      Used to locate sqlplus if set.
-  ORACLE_SID       Required for automatic source ID (local database).
+  CSV_API_URL       Base URL (default http://localhost:8000)
+  ORACLE_CONNECT    Local OS authentication (default: / as sysdba)
+                    Set to / for an externally authenticated read-only account.
+                    Remote connections are not supported by this collector.
+  ORATAB            Default /etc/oratab; --oratab overrides it.
+  PROBE_TIMEOUT     SQL*Plus open-mode probe timeout in seconds (default 60).
+  QUERY_TIMEOUT     SQL*Plus collection timeout in seconds (default 600).
 
-Source ID defaults to hostname shortname + "_" + ORACLE_SID shortname.
-For remote connections, use --source-id with the actual database host/SID.
-Snapshot replaces only rows for TYPE and SOURCE ID. Historical appends.
-Use only trusted, single SELECT queries (or SELECT with a WITH clause).
+Each database uses the ORACLE_SID and ORACLE_HOME from oratab, regardless of
+the startup Y/N flag. Mounted, offline and non-open databases are skipped.
+Snapshot replaces only the upload type and hostname_SID combination.
+Use only trusted single SELECT statements or SELECTs beginning with WITH.
+Exit: 0 = no failures (skips allowed), 1 = one or more failures.
 EOF
 }
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >&2; }
+trim() {
+    local value=$1
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
 
 api_url=${CSV_API_URL:-http://localhost:8000}
-connection=${ORACLE_CONNECT:-/}
+connection=${ORACLE_CONNECT:-/ as sysdba}
+oratab=${ORATAB:-/etc/oratab}
+probe_timeout=${PROBE_TIMEOUT:-60}
+query_timeout=${QUERY_TIMEOUT:-600}
 upload_type=''
 mode=''
 query=''
-source_id=''
 
 while (( $# )); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
-        --type|--mode|--sql|--url|--connect|--source-id)
+        --type|--mode|--sql|--url|--oratab)
             (( $# >= 2 )) || die "Missing value for $1"
             case "$1" in
                 --type) upload_type=$2 ;;
                 --mode) mode=$2 ;;
                 --sql) query=$2 ;;
                 --url) api_url=$2 ;;
-                --connect) connection=$2 ;;
-                --source-id) source_id=$2 ;;
+                --oratab) oratab=$2 ;;
             esac
             shift 2 ;;
         *) die "Unknown argument: $1" ;;
@@ -55,58 +66,155 @@ done
     die "A valid --type is required."
 [[ "$mode" == snapshot || "$mode" == historical ]] ||
     die "--mode must be snapshot or historical."
-[[ -n "$connection" && "$connection" != -* ]] || die "Invalid connection."
 [[ "$api_url" =~ ^https?://[^[:space:]]+$ ]] || die "Invalid API URL."
+[[ "$probe_timeout" =~ ^[1-9][0-9]*$ && "$query_timeout" =~ ^[1-9][0-9]*$ ]] ||
+    die "Timeouts must be positive integers."
+case "$connection" in
+    /|"/ as sysdba"|"/ as sysoper") ;;
+    *) die "ORACLE_CONNECT must be a local OS-authenticated connection." ;;
+esac
+[[ -f "$oratab" && -r "$oratab" ]] || die "Cannot read $oratab."
+for cmd in curl timeout hostname; do
+    command -v "$cmd" >/dev/null 2>&1 || die "$cmd not found."
+done
 
-# Local collector: strip domain suffixes and preserve Oracle SID case.
-# An explicit override is necessary when this host/SID is not the SQL target.
-if [[ -z "$source_id" ]]; then
-    [[ -n "${ORACLE_SID:-}" ]] || die "Set ORACLE_SID or pass --source-id."
-    server=$(hostname -s) || die "Unable to determine server shortname."
-    server=${server%%.*}
-    sid=${ORACLE_SID%%.*}
-    source_id="${server,,}_${sid}"
-fi
-source_pattern='^([A-Za-z0-9][A-Za-z0-9-]{0,62})_([A-Za-z0-9][A-Za-z0-9_#$-]{0,63})$'
-[[ "$source_id" =~ $source_pattern ]] ||
-    die "Source ID must be hostname_SID, with short names and no domain."
-source_id="${BASH_REMATCH[1],,}_${BASH_REMATCH[2]}"
-
-# Trim trailing whitespace and one optional terminator. The query is data here,
-# not shell code: never use eval. This check is not a SQL security boundary.
-query="${query%"${query##*[![:space:]]}"}"
+query=$(trim "$query")
 query="${query%;}"
 shopt -s nocasematch
 [[ "$query" =~ ^[[:space:]]*(SELECT|WITH)[[:space:]] ]] ||
     die "--sql must start with SELECT or WITH."
 shopt -u nocasematch
 
-if [[ -n "${ORACLE_HOME:-}" ]]; then
-    sqlplus="$ORACLE_HOME/bin/sqlplus"
-else
-    sqlplus=sqlplus
-fi
-command -v "$sqlplus" >/dev/null 2>&1 || die "SQL*Plus not found."
-command -v curl >/dev/null 2>&1 || die "curl not found."
+server=$(hostname -s) || die "Unable to determine hostname."
+server=${server%%.*}
+server=${server,,}
+[[ "$server" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "Invalid server shortname."
 
-workdir=$(mktemp -d)
+# Preserve the original PATH so that Oracle homes never accumulate.
+base_path=$PATH
+# Local bequeath connections and CDB root, not a remote default or PDB override.
+unset TWO_TASK LOCAL ORACLE_PDB_SID
+NLS_LANG=${NLS_LANG:-AMERICAN_AMERICA}
+NLS_LANG=${NLS_LANG%%.*}
+export NLS_LANG="${NLS_LANG:-AMERICAN_AMERICA}.AL32UTF8"
+
+workdir=$(mktemp -d) || die "Unable to create temporary directory."
 trap 'rm -rf -- "$workdir"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-csv_file="$workdir/${upload_type}.csv"
-sql_file="$workdir/collect.sql"
-log_file="$workdir/sqlplus.log"
+# Build the SID/home inventory before processing. Do not source oratab.
+# Conflicting entries are unsafe; identical duplicate entries are ignored.
+declare -a sids=()
+declare -A homes=() conflicts=()
+failed=0
+skipped=0
+uploaded=0
+line_no=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+    line_no=$((line_no + 1))
+    line=$(trim "$line")
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    IFS=: read -r sid home flag extra <<< "$line"
+    sid=$(trim "$sid")
+    home=$(trim "$home")
 
-# Make Oracle client output UTF-8. Preserve the configured language/territory
-# when supplied; otherwise choose an explicit default.
-NLS_LANG=${NLS_LANG:-AMERICAN_AMERICA}
-export NLS_LANG="${NLS_LANG%%.*}"
-export NLS_LANG="${NLS_LANG:-AMERICAN_AMERICA}.AL32UTF8"
+    # ASM, Grid Infrastructure management databases and wildcard entries.
+    case "$sid" in
+        +*|-MGMTDB|\*) log "SKIP oratab line $line_no: non-database entry $sid"; continue ;;
+    esac
+    if [[ ! "$sid" =~ ^[A-Za-z0-9][A-Za-z0-9_#$-]{0,63}$ ||
+          "$home" != /* || -z "$flag" || -n "$extra" ]]; then
+        log "FAIL oratab line $line_no: invalid SID/home/flag"
+        failed=$((failed + 1))
+        continue
+    fi
+    if [[ -n "${homes[$sid]+defined}" ]]; then
+        if [[ "${homes[$sid]}" != "$home" ]]; then
+            conflicts[$sid]=1
+        fi
+        continue
+    fi
+    homes[$sid]=$home
+    sids+=("$sid")
+done < "$oratab"
 
-# SQL*Plus CSV markup handles delimiters, quoting and escaping.
-# WHENEVER catches Oracle and OS errors; the log check catches SQL*Plus errors.
-cat > "$sql_file" <<EOF
+(( ${#sids[@]} > 0 )) || die "No valid database entries found in $oratab."
+
+sql_error() {
+    grep -Eq '^[[:space:]]*(SP2-|ORA-|TNS-|ERROR:)' "$1"
+}
+
+# Return 0=uploaded, 2=skipped, 1=failed.
+collect_one() {
+    local sid=$1 home=$2 source_id sqlplus probe_file probe_log csv_file sql_file log_file
+    local open_mode rc
+    export ORACLE_SID="$sid"
+    export ORACLE_HOME="$home"
+    export PATH="$ORACLE_HOME/bin:$base_path"
+    # Isolate Oracle client libraries from any previously configured home.
+    export LD_LIBRARY_PATH="$ORACLE_HOME/lib"
+    source_id="${server}_${ORACLE_SID%%.*}"
+    sqlplus="$ORACLE_HOME/bin/sqlplus"
+
+    if [[ ! -x "$sqlplus" ]]; then
+        log "FAIL $source_id: SQL*Plus unavailable in $ORACLE_HOME"
+        return 1
+    fi
+
+    probe_file="$workdir/probe.sql"
+    probe_log="$workdir/probe.log"
+    sql_file="$workdir/collect.sql"
+    log_file="$workdir/sqlplus.log"
+    csv_file="$workdir/${upload_type}.csv"
+    rm -f -- "$csv_file" || return 1
+
+    cat > "$probe_file" <<'SQL' || return 1
+WHENEVER OSERROR EXIT FAILURE ROLLBACK
+WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+SET ECHO OFF
+SET FEEDBACK OFF
+SET VERIFY OFF
+SET HEADING OFF
+SET PAGESIZE 0
+SET LINESIZE 200
+SET TRIMSPOOL ON
+SET TERMOUT ON
+SET MARKUP CSV OFF
+SELECT 'OPEN_MODE=' || open_mode FROM v$database;
+EXIT SUCCESS ROLLBACK
+SQL
+    rc=0
+    timeout --kill-after=10s "${probe_timeout}s" "$sqlplus" -L -s "$connection" @"$probe_file" >"$probe_log" 2>&1 </dev/null || rc=$?
+
+    # Only known unavailable-instance errors are skips; other failures count.
+    if grep -Eq 'ORA-(01034|27101|01507|01033)(:|[[:space:]])' "$probe_log"; then
+        log "SKIP $source_id: database offline, starting or not mounted"
+        return 2
+    fi
+    if (( rc != 0 )) || sql_error "$probe_log"; then
+        cat "$probe_log" >&2
+        log "FAIL $source_id: open-mode check failed (exit $rc)"
+        return 1
+    fi
+
+    open_mode=$(sed -n 's/^[[:space:]]*OPEN_MODE=//p' "$probe_log")
+    open_mode=$(trim "$open_mode")
+    case "$open_mode" in
+        "READ WRITE"|"READ ONLY"|"READ ONLY WITH APPLY")
+            log "COLLECT $source_id: $open_mode (home=$ORACLE_HOME)" ;;
+        MOUNTED|MIGRATE)
+            log "SKIP $source_id: $open_mode"
+            return 2 ;;
+        *)
+            log "FAIL $source_id: unexpected or missing open_mode: '$open_mode'"
+            return 1 ;;
+    esac
+
+    # Guard again in the collection session, before executing the supplied SQL.
+    # A role/open-mode change between the probe and query cannot cause a
+    # deliberate collection against a mounted database.
+    cat > "$sql_file" <<EOF || return 1
 WHENEVER OSERROR EXIT FAILURE ROLLBACK
 WHENEVER SQLERROR EXIT FAILURE ROLLBACK
 SET ECHO OFF
@@ -115,6 +223,16 @@ SET FEEDBACK OFF
 SET HEADING ON
 SET DEFINE OFF
 SET SQLBLANKLINES ON
+SET TERMOUT ON
+DECLARE
+    l_mode VARCHAR2(30);
+BEGIN
+    SELECT open_mode INTO l_mode FROM v\$database;
+    IF l_mode NOT IN ('READ WRITE', 'READ ONLY', 'READ ONLY WITH APPLY') THEN
+        RAISE_APPLICATION_ERROR(-20001, 'COLLECTOR_DATABASE_NOT_OPEN');
+    END IF;
+END;
+/
 SET TERMOUT OFF
 SET MARKUP CSV ON DELIMITER , QUOTE ON
 SPOOL "$csv_file" REPLACE
@@ -124,33 +242,62 @@ SET TERMOUT ON
 PROMPT COLLECTION_COMPLETE
 EXIT SUCCESS ROLLBACK
 EOF
+    rc=0
+    timeout --kill-after=10s "${query_timeout}s" "$sqlplus" -L -s "$connection" @"$sql_file" >"$log_file" 2>&1 </dev/null || rc=$?
+    if grep -Eq 'ORA-20001: COLLECTOR_DATABASE_NOT_OPEN|ORA-(01034|27101|01507|01033)(:|[[:space:]])' "$log_file"; then
+        log "SKIP $source_id: database became unavailable before collection completed"
+        return 2
+    fi
+    if (( rc != 0 )) || sql_error "$log_file" || ! grep -qx 'COLLECTION_COMPLETE' "$log_file"; then
+        cat "$log_file" >&2
+        log "FAIL $source_id: SQL collection failed (exit $rc); nothing uploaded"
+        return 1
+    fi
 
-if ! "$sqlplus" -L -s "$connection" @"$sql_file" >"$log_file" 2>&1 </dev/null; then
-    cat "$log_file" >&2
-    die "Oracle query failed; nothing uploaded."
-fi
+    # Do not send an empty or error-contaminated spool file. A genuine
+    # header-only CSV is accepted by the API for intentional empty snapshots.
+    if [[ ! -s "$csv_file" ]] || ! grep -q '[^[:space:]]' "$csv_file"; then
+        log "FAIL $source_id: no CSV headers/output; previous data retained"
+        return 1
+    fi
+    if sql_error "$csv_file"; then
+        log "FAIL $source_id: SQL*Plus error in CSV; previous data retained"
+        return 1
+    fi
 
-if grep -Eq '^[[:space:]]*(SP2-|ORA-|TNS-|ERROR:)' "$log_file" ||
-   ! grep -qx 'COLLECTION_COMPLETE' "$log_file"; then
-    cat "$log_file" >&2
-    die "SQL*Plus did not complete cleanly; nothing uploaded."
-fi
+    # No automatic retries: a historical POST is not idempotent.
+    if ! curl --silent --show-error --fail \
+        --connect-timeout 15 --max-time 300 \
+        --form-string "upload_type=$upload_type" \
+        --form-string "mode=$mode" \
+        --form-string "source_id=$source_id" \
+        --form "file=@$csv_file;type=text/csv" \
+        "${api_url%/}/state"; then
+        log "FAIL $source_id: HTTP upload failed; check API before retrying"
+        return 1
+    fi
+    printf '\n'
+    log "PASS $source_id: $upload_type uploaded"
+    return 0
+}
 
-# SQL*Plus may not emit column headers for zero rows. Fail closed rather
-# than clear a snapshot accidentally. A header-only CSV can be uploaded
-# explicitly to /state to intentionally clear a collection.
-[[ -s "$csv_file" ]] && grep -q '[^[:space:]]' "$csv_file" ||
-    die "No CSV headers/output produced; nothing uploaded."
-if grep -Eq '^[[:space:]]*(SP2-|ORA-|TNS-|ERROR:)' "$csv_file"; then
-    die "SQL*Plus error detected in CSV output; nothing uploaded."
-fi
+for sid in "${sids[@]}"; do
+    if [[ -n "${conflicts[$sid]+defined}" ]]; then
+        log "FAIL $sid: conflicting ORACLE_HOME entries in $oratab"
+        failed=$((failed + 1))
+        continue
+    fi
+    if collect_one "$sid" "${homes[$sid]}"; then
+        uploaded=$((uploaded + 1))
+    else
+        rc=$?
+        if (( rc == 2 )); then
+            skipped=$((skipped + 1))
+        else
+            failed=$((failed + 1))
+        fi
+    fi
+done
 
-# Do not retry POST automatically: historical uploads are not idempotent.
-curl --silent --show-error --fail \
-    --connect-timeout 15 --max-time 300 \
-    --form-string "upload_type=$upload_type" \
-    --form-string "mode=$mode" \
-    --form-string "source_id=$source_id" \
-    --form "file=@$csv_file;type=text/csv" \
-    "${api_url%/}/state"
-printf '\n'
+log "SUMMARY $upload_type: uploaded=$uploaded skipped=$skipped failed=$failed"
+(( failed == 0 )) || exit 1

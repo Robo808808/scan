@@ -16,7 +16,7 @@ from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 
 
-DB_PATH = Path(os.getenv("CSV_DB_PATH", "collections.sqlite3"))
+DB_PATH = Path(os.getenv("CSV_DB_PATH", "collections_v2.sqlite3"))
 MAX_UPLOAD_BYTES = int(os.getenv("CSV_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
 UPLOAD_TYPE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 SOURCE_ID_PATTERN = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,62})_([A-Za-z0-9][A-Za-z0-9_#$-]{0,63})")
@@ -24,15 +24,10 @@ BATCH_SIZE = 1000
 csv.field_size_limit(10 * 1024 * 1024)
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS collection_types (
-    upload_type TEXT PRIMARY KEY,
-    headers_json TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS uploads (
     upload_id INTEGER PRIMARY KEY,
-    upload_type TEXT NOT NULL REFERENCES collection_types(upload_type),
-    source_id TEXT,
+    upload_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
     filename TEXT,
     uploaded_at TEXT NOT NULL DEFAULT (
         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -44,12 +39,17 @@ CREATE TABLE IF NOT EXISTS uploads (
 CREATE INDEX IF NOT EXISTS uploads_by_type
     ON uploads(upload_type, upload_id);
 
+CREATE INDEX IF NOT EXISTS uploads_by_type_source
+    ON uploads(upload_type, source_id, upload_id);
+
 CREATE TABLE IF NOT EXISTS collection_rows (
-    upload_id INTEGER NOT NULL REFERENCES uploads(upload_id),
+    upload_id INTEGER NOT NULL REFERENCES uploads(upload_id) ON DELETE CASCADE,
     row_number INTEGER NOT NULL,
     data_json TEXT NOT NULL,
     PRIMARY KEY (upload_id, row_number)
 );
+
+PRAGMA user_version = 2;
 """
 
 
@@ -68,21 +68,21 @@ async def lifespan(app: FastAPI):
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
-        conn.executescript(SCHEMA)
-        # Upgrade existing repositories without guessing the source of old rows.
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(uploads)")}
-            if "source_id" not in columns:
-                conn.execute("ALTER TABLE uploads ADD COLUMN source_id TEXT")
-            conn.execute(
-                """CREATE INDEX IF NOT EXISTS uploads_by_type_source
-                   ON uploads(upload_type, source_id, upload_id)"""
+        # This release uses a fresh two-table repository. Do not silently
+        # modify or delete an older database if an old path is configured.
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        existing = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        if version != 2 and (version != 0 or existing):
+            raise RuntimeError(
+                "Incompatible SQLite repository; configure CSV_DB_PATH to a new file."
             )
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nCOMMIT;")
     yield
 
 
-app = FastAPI(title="CSV Collection API", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="CSV Collection API", version="2.0.0", lifespan=lifespan)
 
 
 def validate_type(upload_type: str) -> None:
@@ -134,7 +134,7 @@ def upload_state(
     upload_type: str = Form(...),
     file: UploadFile = File(...),
     source_id: str = Form(...),
-    mode: Literal["snapshot", "historical"] = Form("historical"),
+    mode: Literal["snapshot", "historical"] = Form(...),
 ):
     """Replace or append records for one upload type and source."""
     validate_type(upload_type)
@@ -159,13 +159,6 @@ def upload_state(
         with connect() as conn, conn:
             # Serialize schema/header changes and make the upload all-or-nothing.
             conn.execute("BEGIN IMMEDIATE")
-
-            conn.execute(
-                """INSERT INTO collection_types(upload_type, headers_json)
-                   VALUES (?, ?)
-                   ON CONFLICT(upload_type) DO NOTHING""",
-                (upload_type, json.dumps(headers)),
-            )
 
             upload_id = conn.execute(
                 """INSERT INTO uploads(upload_type, source_id, filename, headers_json)
@@ -208,25 +201,12 @@ def upload_state(
                 # Remove earlier uploads only for this type AND source. Keep the new ID.
                 # Validation, insertion, deletion and header replacement are atomic.
                 conn.execute(
-                    """DELETE FROM collection_rows
-                       WHERE upload_id IN (
-                           SELECT upload_id FROM uploads
-                           WHERE upload_type = ? AND source_id = ? AND upload_id <> ?
-                       )""",
-                    (upload_type, source_id, upload_id),
-                )
-                conn.execute(
                     "DELETE FROM uploads WHERE upload_type = ? AND source_id = ? AND upload_id <> ?",
                     (upload_type, source_id, upload_id),
                 )
 
-            # Rebuild the union from all remaining uploads, since another source
-            # may still use a column removed by this snapshot.
+            # Header union is derived from retained uploads; no cached table.
             merged_headers = active_headers(conn, upload_type)
-            conn.execute(
-                "UPDATE collection_types SET headers_json = ? WHERE upload_type = ?",
-                (json.dumps(merged_headers), upload_type),
-            )
 
         return {
             "upload_type": upload_type,
@@ -278,7 +258,7 @@ def fetch_state(upload_type: str, source_id: str | None = None):
                 query += " ORDER BY u.upload_id, r.row_number"
                 for row_source, data_json in conn.execute(query, params):
                     row = json.loads(data_json)
-                    writer.writerow([row_source or "", *[row.get(h, "") for h in headers]])
+                    writer.writerow([row_source, *[row.get(h, "") for h in headers]])
                 wrapper.flush()
             finally:
                 # The response, rather than the text wrapper, owns the file.
