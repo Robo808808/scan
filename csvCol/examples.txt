@@ -1,0 +1,108 @@
+Method	Route	                Purpose
+POST	/state	                Upload a CSV file with an upload type
+GET	    /fetch/{upload_type}	Download all records associated with an upload type
+GET	    /docs	                Swagger API interface
+
+Database schema
+Rather than dynamically creating SQLite tables, each CSV record is stored as JSON. This allows any SQL query output to be collected.
+collection_types
+Column	        Data type
+upload_type	    TEXT — Primary key
+headers_json	TEXT (JSON)
+uploads
+Column	        Data type
+upload_id	    INTEGER — Primary key
+upload_type	    TEXT — Foreign key
+filename	    TEXT
+uploaded_at	    TEXT — UTC timestamp
+headers_json	TEXT (JSON)
+row_count	    INTEGER
+collection_rows
+Column	        Data type
+upload_id	    INTEGER — Foreign key
+row_number	    INTEGER
+data_json	    TEXT (JSON)
+For example, a database inventory record would be stored internally as:
+
+{
+  "hostname": "server01",
+  "oracle_sid": "PROD01",
+  "version": "19.33.0.0.0",
+  "database_role": "PRIMARY"
+}
+
+
+python3 -m venv venv
+source venv/bin/activate
+
+pip install fastapi uvicorn python-multipart
+
+export CSV_DB_PATH=/opt/collections/collections.sqlite3
+
+uvicorn csv_collection_api:app \
+  --host 0.0.0.0 \
+  --port 8000
+
+
+
+Example collection:
+
+hostname,oracle_sid,version,database_role
+server01,PROD01,19.33,PRIMARY
+server02,PROD02,19.32,PRIMARY
+server03,PROD01,19.33,PHYSICAL STANDBY
+
+Example upload:
+curl --fail-with-body -X POST \
+  http://localhost:8000/state \
+  -F "upload_type=oracle_inventory" \
+  -F "file=@oracle_inventory.csv"
+
+Example response:
+
+{
+  "upload_type": "oracle_inventory",
+  "upload_id": 1,
+  "rows_uploaded": 3,
+  "collection_headers": [
+    "hostname",
+    "oracle_sid",
+    "version",
+    "database_role"
+  ]
+}
+
+Download:
+curl --fail -o oracle_inventory.csv \
+  http://localhost:8000/fetch/oracle_inventory
+
+The application also supports evolving CSV structures within the same upload type.
+
+First upload:
+hostname	oracle_sid
+server01	PROD01
+Second upload:
+hostname	oracle_sid	version
+server02	PROD02	    19.33
+Consolidated download:
+hostname	oracle_sid	version
+server01	PROD01
+server02	PROD02	    19.33
+Columns are matched by header name rather than position. Missing values are left blank, and the header appears only once in the downloaded CSV.
+
+Application capabilities
+- Automatic creation of collection types.
+- Flexible CSV headers and column ordering.
+- Persistent storage across application restarts.
+- Upload history and row counts.
+- Atomic transactions, preventing partially imported CSV files.
+- Validation of malformed CSV files and duplicate headers.
+- Support for quoted fields and UTF-8 files.
+- Batched inserts.
+- Chunked CSV downloads using a temporary disk file to minimise memory consumption.
+- SQLite WAL mode for improved read/write concurrency.
+- Configurable upload size limit, defaulting to 100 MB.
+
+The current implementation is append-only, so repeated uploads retain historical records, including duplicates. CSV values are preserved as strings rather than automatically converted to numeric or date types.
+
+Authentication is not yet implemented, application should be restricted to a trusted network or placed behind an existing authenticated revers proxy.

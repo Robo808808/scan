@@ -1,0 +1,238 @@
+"""Generic CSV collection API. Run: uvicorn csv_collection_api:app --port 8000."""
+
+import csv
+import io
+import json
+import os
+import re
+import sqlite3
+import tempfile
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
+
+
+DB_PATH = Path(os.getenv("CSV_DB_PATH", "collections.sqlite3"))
+MAX_UPLOAD_BYTES = int(os.getenv("CSV_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+UPLOAD_TYPE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+BATCH_SIZE = 1000
+csv.field_size_limit(10 * 1024 * 1024)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS collection_types (
+    upload_type TEXT PRIMARY KEY,
+    headers_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS uploads (
+    upload_id INTEGER PRIMARY KEY,
+    upload_type TEXT NOT NULL REFERENCES collection_types(upload_type),
+    filename TEXT,
+    uploaded_at TEXT NOT NULL DEFAULT (
+        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    ),
+    headers_json TEXT NOT NULL,
+    row_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS uploads_by_type
+    ON uploads(upload_type, upload_id);
+
+CREATE TABLE IF NOT EXISTS collection_rows (
+    upload_id INTEGER NOT NULL REFERENCES uploads(upload_id),
+    row_number INTEGER NOT NULL,
+    data_json TEXT NOT NULL,
+    PRIMARY KEY (upload_id, row_number)
+);
+"""
+
+
+@contextmanager
+def connect():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with connect() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(SCHEMA)
+    yield
+
+
+app = FastAPI(title="CSV Collection API", version="1.0.0", lifespan=lifespan)
+
+
+def validate_type(upload_type: str) -> None:
+    if not UPLOAD_TYPE_PATTERN.fullmatch(upload_type):
+        raise HTTPException(
+            422, "Upload type must be 1-64 letters, digits, hyphens or underscores, "
+                 "starting with a letter or digit."
+        )
+
+
+@app.post("/state", status_code=201)
+def upload_state(
+    upload_type: str = Form(...),
+    file: UploadFile = File(...),
+):
+    """Append CSV records to a named collection, using the first row as headers."""
+    validate_type(upload_type)
+
+    # FastAPI has already parsed the multipart body at this point.
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "CSV exceeds the upload size limit.")
+
+    # utf-8-sig accepts UTF-8 files with or without a byte-order mark.
+    source = io.TextIOWrapper(file.file, encoding="utf-8-sig", newline="")
+    reader = csv.reader(source, strict=True)
+
+    try:
+        headers = next(reader, None)
+        if not headers or any(not h.strip() for h in headers):
+            raise HTTPException(422, "CSV requires non-empty column headers.")
+        if len(set(headers)) != len(headers):
+            raise HTTPException(422, "CSV contains duplicate column headers.")
+
+        with connect() as conn, conn:
+            # Serialize schema/header changes and make the upload all-or-nothing.
+            conn.execute("BEGIN IMMEDIATE")
+
+            existing = conn.execute(
+                "SELECT headers_json FROM collection_types WHERE upload_type = ?",
+                (upload_type,),
+            ).fetchone()
+            merged_headers = json.loads(existing[0]) if existing else []
+            merged_headers = list(dict.fromkeys(merged_headers + headers))
+
+            conn.execute(
+                """INSERT INTO collection_types(upload_type, headers_json)
+                   VALUES (?, ?)
+                   ON CONFLICT(upload_type) DO UPDATE
+                   SET headers_json = excluded.headers_json""",
+                (upload_type, json.dumps(merged_headers)),
+            )
+
+            upload_id = conn.execute(
+                """INSERT INTO uploads(upload_type, filename, headers_json)
+                   VALUES (?, ?, ?)""",
+                (upload_type, file.filename, json.dumps(headers)),
+            ).lastrowid
+
+            count = 0
+            batch = []
+            insert_sql = """INSERT INTO collection_rows
+                            (upload_id, row_number, data_json) VALUES (?, ?, ?)"""
+
+            for values in reader:
+                if not values:  # Ignore completely blank physical lines.
+                    continue
+                if len(values) != len(headers):
+                    raise HTTPException(
+                        422,
+                        f"CSV line {reader.line_num}: expected {len(headers)} "
+                        f"fields, found {len(values)}.",
+                    )
+
+                count += 1
+                data = dict(zip(headers, values))
+                batch.append((upload_id, count, json.dumps(data, ensure_ascii=False)))
+
+                if len(batch) >= BATCH_SIZE:
+                    conn.executemany(insert_sql, batch)
+                    batch.clear()
+
+            if batch:
+                conn.executemany(insert_sql, batch)
+
+            conn.execute(
+                "UPDATE uploads SET row_count = ? WHERE upload_id = ?",
+                (count, upload_id),
+            )
+
+        return {
+            "upload_type": upload_type,
+            "upload_id": upload_id,
+            "rows_uploaded": count,
+            "collection_headers": merged_headers,
+        }
+
+    except (UnicodeError, csv.Error) as exc:
+        raise HTTPException(
+            422, f"Invalid UTF-8 CSV near line {reader.line_num}: {exc}"
+        ) from exc
+    finally:
+        # Leave the underlying upload file for FastAPI to close.
+        source.detach()
+
+
+@app.get("/fetch/{upload_type}")
+def fetch_state(upload_type: str):
+    """Download every stored row for this type as one CSV with one header row."""
+    validate_type(upload_type)
+
+    # Use a temporary disk file rather than building an unbounded CSV in memory.
+    output = tempfile.TemporaryFile(mode="w+b")
+    try:
+        with connect() as conn, conn:
+            # Consistent snapshot of the collection headers and associated rows.
+            conn.execute("BEGIN")
+            result = conn.execute(
+                "SELECT headers_json FROM collection_types WHERE upload_type = ?",
+                (upload_type,),
+            ).fetchone()
+            if result is None:
+                raise HTTPException(404, "Upload type not found.")
+
+            headers = json.loads(result[0])
+
+            wrapper = io.TextIOWrapper(output, encoding="utf-8", newline="")
+            try:
+                writer = csv.writer(wrapper)
+                writer.writerow(headers)
+                rows = conn.execute(
+                    """SELECT r.data_json
+                       FROM uploads u
+                       JOIN collection_rows r ON r.upload_id = u.upload_id
+                       WHERE u.upload_type = ?
+                       ORDER BY u.upload_id, r.row_number""",
+                    (upload_type,),
+                )
+                for (data_json,) in rows:
+                    row = json.loads(data_json)
+                    writer.writerow([row.get(header, "") for header in headers])
+                wrapper.flush()
+            finally:
+                # The response, rather than the text wrapper, owns the file.
+                wrapper.detach()
+
+        output.seek(0)
+    except BaseException:
+        output.close()
+        raise
+
+    def chunks():
+        try:
+            while chunk := output.read(64 * 1024):
+                yield chunk
+        finally:
+            output.close()
+
+    return StreamingResponse(
+        chunks(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="{upload_type}.csv"',
+            "Cache-Control": "no-store",
+        },
+        background=BackgroundTask(output.close),
+    )
