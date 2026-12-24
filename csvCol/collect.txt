@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -18,6 +19,7 @@ from starlette.background import BackgroundTask
 DB_PATH = Path(os.getenv("CSV_DB_PATH", "collections.sqlite3"))
 MAX_UPLOAD_BYTES = int(os.getenv("CSV_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
 UPLOAD_TYPE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+SOURCE_ID_PATTERN = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,62})_([A-Za-z0-9][A-Za-z0-9_#$-]{0,63})")
 BATCH_SIZE = 1000
 csv.field_size_limit(10 * 1024 * 1024)
 
@@ -30,6 +32,7 @@ CREATE TABLE IF NOT EXISTS collection_types (
 CREATE TABLE IF NOT EXISTS uploads (
     upload_id INTEGER PRIMARY KEY,
     upload_type TEXT NOT NULL REFERENCES collection_types(upload_type),
+    source_id TEXT,
     filename TEXT,
     uploaded_at TEXT NOT NULL DEFAULT (
         strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -66,10 +69,20 @@ async def lifespan(app: FastAPI):
     with connect() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        # Upgrade existing repositories without guessing the source of old rows.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(uploads)")}
+            if "source_id" not in columns:
+                conn.execute("ALTER TABLE uploads ADD COLUMN source_id TEXT")
+            conn.execute(
+                """CREATE INDEX IF NOT EXISTS uploads_by_type_source
+                   ON uploads(upload_type, source_id, upload_id)"""
+            )
     yield
 
 
-app = FastAPI(title="CSV Collection API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="CSV Collection API", version="1.2.0", lifespan=lifespan)
 
 
 def validate_type(upload_type: str) -> None:
@@ -80,13 +93,52 @@ def validate_type(upload_type: str) -> None:
         )
 
 
+def normalize_source_id(source_id: str) -> str:
+    match = SOURCE_ID_PATTERN.fullmatch(source_id)
+    if not match:
+        raise HTTPException(
+            422, "source_id must be hostname_SID, using short names without domains."
+        )
+    # Hostnames are case-insensitive; Oracle SIDs may be case-sensitive.
+    return f"{match.group(1).lower()}_{match.group(2)}"
+
+
+def active_headers(conn, upload_type: str, source_id: str | None = None):
+    """Return the union of headers of retained uploads (None if no match)."""
+    sql = "SELECT headers_json FROM uploads WHERE upload_type = ?"
+    params = [upload_type]
+    if source_id is not None:
+        sql += " AND source_id = ?"
+        params.append(source_id)
+    sql += " ORDER BY upload_id"
+
+    headers = {}
+    found = False
+    for (headers_json,) in conn.execute(sql, params):
+        found = True
+        headers.update(dict.fromkeys(json.loads(headers_json)))
+    return list(headers) if found else None
+
+
+def metadata_header(headers: list[str]) -> str:
+    """Preserve uploaded column names even if one is already named source_id."""
+    existing = {h.casefold() for h in headers}
+    name = "source_id"
+    while name.casefold() in existing:
+        name = "_" + name
+    return name
+
+
 @app.post("/state", status_code=201)
 def upload_state(
     upload_type: str = Form(...),
     file: UploadFile = File(...),
+    source_id: str = Form(...),
+    mode: Literal["snapshot", "historical"] = Form("historical"),
 ):
-    """Append CSV records to a named collection, using the first row as headers."""
+    """Replace or append records for one upload type and source."""
     validate_type(upload_type)
+    source_id = normalize_source_id(source_id)
 
     # FastAPI has already parsed the multipart body at this point.
     if file.size is not None and file.size > MAX_UPLOAD_BYTES:
@@ -97,7 +149,8 @@ def upload_state(
     reader = csv.reader(source, strict=True)
 
     try:
-        headers = next(reader, None)
+        # SQL*Plus CSV output may begin with empty lines.
+        headers = next((row for row in reader if row), None)
         if not headers or any(not h.strip() for h in headers):
             raise HTTPException(422, "CSV requires non-empty column headers.")
         if len(set(headers)) != len(headers):
@@ -107,25 +160,17 @@ def upload_state(
             # Serialize schema/header changes and make the upload all-or-nothing.
             conn.execute("BEGIN IMMEDIATE")
 
-            existing = conn.execute(
-                "SELECT headers_json FROM collection_types WHERE upload_type = ?",
-                (upload_type,),
-            ).fetchone()
-            merged_headers = json.loads(existing[0]) if existing else []
-            merged_headers = list(dict.fromkeys(merged_headers + headers))
-
             conn.execute(
                 """INSERT INTO collection_types(upload_type, headers_json)
                    VALUES (?, ?)
-                   ON CONFLICT(upload_type) DO UPDATE
-                   SET headers_json = excluded.headers_json""",
-                (upload_type, json.dumps(merged_headers)),
+                   ON CONFLICT(upload_type) DO NOTHING""",
+                (upload_type, json.dumps(headers)),
             )
 
             upload_id = conn.execute(
-                """INSERT INTO uploads(upload_type, filename, headers_json)
-                   VALUES (?, ?, ?)""",
-                (upload_type, file.filename, json.dumps(headers)),
+                """INSERT INTO uploads(upload_type, source_id, filename, headers_json)
+                   VALUES (?, ?, ?, ?)""",
+                (upload_type, source_id, file.filename, json.dumps(headers)),
             ).lastrowid
 
             count = 0
@@ -159,8 +204,34 @@ def upload_state(
                 (count, upload_id),
             )
 
+            if mode == "snapshot":
+                # Remove earlier uploads only for this type AND source. Keep the new ID.
+                # Validation, insertion, deletion and header replacement are atomic.
+                conn.execute(
+                    """DELETE FROM collection_rows
+                       WHERE upload_id IN (
+                           SELECT upload_id FROM uploads
+                           WHERE upload_type = ? AND source_id = ? AND upload_id <> ?
+                       )""",
+                    (upload_type, source_id, upload_id),
+                )
+                conn.execute(
+                    "DELETE FROM uploads WHERE upload_type = ? AND source_id = ? AND upload_id <> ?",
+                    (upload_type, source_id, upload_id),
+                )
+
+            # Rebuild the union from all remaining uploads, since another source
+            # may still use a column removed by this snapshot.
+            merged_headers = active_headers(conn, upload_type)
+            conn.execute(
+                "UPDATE collection_types SET headers_json = ? WHERE upload_type = ?",
+                (json.dumps(merged_headers), upload_type),
+            )
+
         return {
             "upload_type": upload_type,
+            "source_id": source_id,
+            "mode": mode,
             "upload_id": upload_id,
             "rows_uploaded": count,
             "collection_headers": merged_headers,
@@ -176,9 +247,11 @@ def upload_state(
 
 
 @app.get("/fetch/{upload_type}")
-def fetch_state(upload_type: str):
-    """Download every stored row for this type as one CSV with one header row."""
+def fetch_state(upload_type: str, source_id: str | None = None):
+    """Download all sources for a type, or just the specified source."""
     validate_type(upload_type)
+    if source_id is not None:
+        source_id = normalize_source_id(source_id)
 
     # Use a temporary disk file rather than building an unbounded CSV in memory.
     output = tempfile.TemporaryFile(mode="w+b")
@@ -186,30 +259,26 @@ def fetch_state(upload_type: str):
         with connect() as conn, conn:
             # Consistent snapshot of the collection headers and associated rows.
             conn.execute("BEGIN")
-            result = conn.execute(
-                "SELECT headers_json FROM collection_types WHERE upload_type = ?",
-                (upload_type,),
-            ).fetchone()
-            if result is None:
-                raise HTTPException(404, "Upload type not found.")
-
-            headers = json.loads(result[0])
+            headers = active_headers(conn, upload_type, source_id)
+            if headers is None:
+                raise HTTPException(404, "Upload type or source not found.")
 
             wrapper = io.TextIOWrapper(output, encoding="utf-8", newline="")
             try:
                 writer = csv.writer(wrapper)
-                writer.writerow(headers)
-                rows = conn.execute(
-                    """SELECT r.data_json
-                       FROM uploads u
-                       JOIN collection_rows r ON r.upload_id = u.upload_id
-                       WHERE u.upload_type = ?
-                       ORDER BY u.upload_id, r.row_number""",
-                    (upload_type,),
-                )
-                for (data_json,) in rows:
+                writer.writerow([metadata_header(headers), *headers])
+                query = """SELECT u.source_id, r.data_json
+                           FROM uploads u
+                           JOIN collection_rows r ON r.upload_id = u.upload_id
+                           WHERE u.upload_type = ?"""
+                params = [upload_type]
+                if source_id is not None:
+                    query += " AND u.source_id = ?"
+                    params.append(source_id)
+                query += " ORDER BY u.upload_id, r.row_number"
+                for row_source, data_json in conn.execute(query, params):
                     row = json.loads(data_json)
-                    writer.writerow([row.get(header, "") for header in headers])
+                    writer.writerow([row_source or "", *[row.get(h, "") for h in headers]])
                 wrapper.flush()
             finally:
                 # The response, rather than the text wrapper, owns the file.
@@ -227,11 +296,12 @@ def fetch_state(upload_type: str):
         finally:
             output.close()
 
+    filename = f"{upload_type}_{source_id}.csv" if source_id else f"{upload_type}.csv"
     return StreamingResponse(
         chunks(),
         media_type="text/csv",
         headers={
-            "Content-Disposition": f'attachment; filename="{upload_type}.csv"',
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store",
         },
         background=BackgroundTask(output.close),

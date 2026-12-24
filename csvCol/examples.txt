@@ -1,7 +1,16 @@
-Method	Route	                Purpose
-POST	/state	                Upload a CSV file with an upload type
-GET	    /fetch/{upload_type}	Download all records associated with an upload type
-GET	    /docs	                Swagger API interface
+The /state route  accepts an additional mode parameter.
+Parameter	Value	        Description
+upload_type	User-defined	Identifies the collection
+mode	    snapshot	    Replaces all existing records for the upload type
+mode	    historical	    Appends records to the existing collection
+file	    CSV file	    Query output including column headers
+The default mode is historical.
+
+Method	Route	                            Description
+POST	/state	                            Upload CSV with source ID and collection type
+GET	    /fetch/{upload_type}	            Download all sources for a collection
+GET	    /fetch/{upload_type}?source_id=...	Download a specific source
+GET	    /docs	                            Swagger API documentation
 
 Database schema
 Rather than dynamically creating SQLite tables, each CSV record is stored as JSON. This allows any SQL query output to be collected.
@@ -73,8 +82,9 @@ Example response:
 }
 
 Download:
-curl --fail -o oracle_inventory.csv \
-  http://localhost:8000/fetch/oracle_inventory
+curl --fail \
+  http://collection-server:8000/fetch/oracle_components \
+  -o oracle_components.csv
 
 The application also supports evolving CSV structures within the same upload type.
 
@@ -90,19 +100,82 @@ server01	PROD01
 server02	PROD02	    19.33
 Columns are matched by header name rather than position. Missing values are left blank, and the header appears only once in the downloaded CSV.
 
-Application capabilities
-- Automatic creation of collection types.
-- Flexible CSV headers and column ordering.
-- Persistent storage across application restarts.
-- Upload history and row counts.
-- Atomic transactions, preventing partially imported CSV files.
-- Validation of malformed CSV files and duplicate headers.
-- Support for quoted fields and UTF-8 files.
-- Batched inserts.
-- Chunked CSV downloads using a temporary disk file to minimise memory consumption.
-- SQLite WAL mode for improved read/write concurrency.
-- Configurable upload size limit, defaulting to 100 MB.
+2. Configure the Bash script
 
-The current implementation is append-only, so repeated uploads retain historical records, including duplicates. CSV values are preserved as strings rather than automatically converted to numeric or date types.
+chmod 750 collect_upload.sh
 
-Authentication is not yet implemented, application should be restricted to a trusted network or placed behind an existing authenticated revers proxy.
+export ORACLE_HOME=/u01/app/oracle/product/19c/dbhome_1
+export ORACLE_SID=PROD01
+export CSV_API_URL=http://collection-server:8000
+
+export ORACLE_CONNECT="/@COLLECTOR"
+Alternatively, the connection can be passed using the --connect parameter.
+
+Bash script parameters
+Parameter	Required	Description
+--type	    Yes	        Collection name
+--mode	    Yes	        Snapshot or historical
+--sql	    Yes	        SQL SELECT statement
+--url	    No	        Override the API URL
+--connect	No	        Override the database connection
+--help	    No	        Display usage instructions
+
+The SQL statement may contain multiple lines and can be supplied with or without a terminating semicolon.
+
+./collect_upload.sh \
+  --type oracle_inventory \
+  --mode snapshot \
+  --sql "
+    SELECT
+        i.host_name,
+        i.instance_name,
+        i.version,
+        d.db_unique_name,
+        d.database_role,
+        d.open_mode
+    FROM v\$instance i
+    CROSS JOIN v\$database d
+  "
+
+  ./collect_upload.sh \
+  --type oracle_parameters \
+  --mode historical \
+  --sql "
+    SELECT
+        SYSTIMESTAMP AS collected_at,
+        i.host_name,
+        i.instance_name,
+        p.name,
+        p.value
+    FROM v\$parameter p
+    CROSS JOIN v\$instance i
+  "
+
+  collections/
+├── collect_upload.sh
+└── sql/
+    ├── oracle_inventory.sql
+    ├── oracle_components.sql
+    ├── oracle_patches.sql
+    └── oracle_parameters.sql
+
+./collect_upload.sh \
+  --type oracle_components \
+  --mode snapshot \
+  --sql "$(cat sql/oracle_components.sql)"
+
+
+  curl --fail -X POST \
+  http://collection-server:8000/state \
+  -F "upload_type=oracle_inventory" \
+  -F "source_id=server01_PROD01" \
+  -F "mode=snapshot" \
+  -F "file=@inventory.csv"
+
+  curl --fail \
+  http://collection-server:8000/fetch/oracle_inventory \
+  -o oracle_inventory_all.csv
+
+  curl --fail \
+  "http://collection-server:8000/fetch/oracle_inventory?source_id=server01_PROD01" \
+  -o oracle_inventory_server01_PROD01.csv
