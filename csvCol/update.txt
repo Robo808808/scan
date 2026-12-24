@@ -1,3 +1,413 @@
+#!/bin/sh
+# Solaris 10 /bin/sh is the historic Bourne shell. Re-exec its POSIX shell.
+# Keep this bootstrap compatible with the historic shell.
+if test -x /usr/xpg4/bin/sh && test "${COLLECT_POSIX_SHELL-}" != yes; then
+    COLLECT_POSIX_SHELL=yes
+    export COLLECT_POSIX_SHELL
+    exec /usr/xpg4/bin/sh "$0" "$@"
+fi
+set -u
+umask 077
+
+usage() {
+    cat <<'EOF'
+Usage:
+  collect_upload.sh --type TYPE --mode snapshot|historical \
+    --sql 'SELECT ...' [--url https://server:8000] [--oratab /etc/oratab]
+
+Environment:
+  CSV_API_URL       Base URL (default http://localhost:8000)
+  CSV_HTTP_CLIENT   auto (default), curl, perl, or python3
+  ORACLE_CONNECT    Local OS authentication (default: / as sysdba)
+  ORATAB            Override /etc/oratab (Solaris fallback /var/opt/oracle/oratab)
+  PROBE_TIMEOUT     Open-mode probe timeout (default 60 seconds)
+  QUERY_TIMEOUT     SQL execution timeout (default 600 seconds)
+  UPLOAD_TIMEOUT    HTTP upload timeout (default 300 seconds)
+
+Requires a POSIX shell and utilities, SQL*Plus 12.2+ and one HTTP transport:
+  curl: HTTP or HTTPS; preferred when present
+  perl: HTTP only, using core IO::Socket::INET (no CPAN dependencies)
+  python3: HTTP or HTTPS, using standard library and verified TLS
+
+Run only trusted SQL queries. Snapshot replacement is scoped by type and
+hostname_SID. Mounted/offline databases retain their previous data.
+Exit 0: no failures (skips allowed); 1: one or more failures.
+EOF
+}
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >&2; }
+trim() (
+    value=$1
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+)
+matches() { printf '%s\n' "$1" | LC_ALL=C grep -Eq "$2"; }
+
+os=$(uname -s) || die "uname failed."
+case "$os" in
+    SunOS) PATH="/usr/xpg4/bin:$PATH" ;;
+    AIX|Linux) ;;
+    *) log "WARN: untested OS $os" ;;
+esac
+export PATH
+base_path=$PATH
+api_url=${CSV_API_URL:-http://localhost:8000}
+transport=${CSV_HTTP_CLIENT:-auto}
+connection=${ORACLE_CONNECT:-/ as sysdba}
+oratab=${ORATAB:-/etc/oratab}
+if [ "$os" = SunOS ] && [ -z "${ORATAB:-}" ] && [ ! -r "$oratab" ]; then
+    oratab=/var/opt/oracle/oratab
+fi
+probe_timeout=${PROBE_TIMEOUT:-60}
+query_timeout=${QUERY_TIMEOUT:-600}
+upload_timeout=${UPLOAD_TIMEOUT:-300}
+upload_type=''
+mode=''
+query=''
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --type|--mode|--sql|--url|--oratab)
+            [ "$#" -ge 2 ] || die "Missing value for $1"
+            case "$1" in
+                --type) upload_type=$2 ;;
+                --mode) mode=$2 ;;
+                --sql) query=$2 ;;
+                --url) api_url=$2 ;;
+                --oratab) oratab=$2 ;;
+            esac
+            shift 2 ;;
+        *) die "Unknown argument: $1" ;;
+    esac
+done
+case "$upload_type" in *[!A-Za-z0-9_-]*) die "Invalid --type." ;; esac
+matches "$upload_type" '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$' || die "Invalid --type."
+case "$mode" in snapshot|historical) ;; *) die "Invalid --mode." ;; esac
+case "$api_url" in *[[:space:]]*) die "Invalid API URL." ;; esac
+matches "$api_url" '^https?://[^[:space:]]+$' || die "Invalid API URL."
+for seconds in "$probe_timeout" "$query_timeout" "$upload_timeout"; do
+    case "$seconds" in *[!0-9]*) die "Invalid timeout." ;; esac
+    matches "$seconds" '^[1-9][0-9]*$' || die "Timeouts must be positive integers."
+done
+case "$connection" in
+    /|"/ as sysdba"|"/ as sysoper") ;;
+    *) die "Use a local OS-authenticated ORACLE_CONNECT." ;;
+esac
+[ -f "$oratab" ] && [ -r "$oratab" ] || die "Cannot read $oratab."
+
+query=$(trim "$query")
+query=${query%;}
+printf '%s\n' "$query" | sed -n '1p' | LC_ALL=C grep -iEq '^[[:space:]]*(select|with)([[:space:]]|$)' ||
+    die "--sql must start with SELECT or WITH."
+
+server=$(uname -n) || die "Unable to determine hostname."
+server=${server%%.*}
+server=$(printf '%s' "$server" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+matches "$server" '^[a-z0-9][a-z0-9-]{0,62}$' || die "Invalid server shortname."
+
+# Choose a transport before processing any databases. Never downgrade HTTPS.
+have_perl() { command -v perl >/dev/null 2>&1 && perl -MIO::Socket::INET -e 1 >/dev/null 2>&1; }
+have_python() { command -v python3 >/dev/null 2>&1 && python3 -c 'import sys, ssl, urllib.request; sys.exit(0 if sys.version_info >= (3, 6) else 1)' >/dev/null 2>&1; }
+if [ "$transport" = auto ]; then
+    if command -v curl >/dev/null 2>&1; then transport=curl
+    elif [ "${api_url#http://}" != "$api_url" ] && have_perl; then transport=perl
+    elif have_python; then transport=python3
+    else die "No usable HTTP transport. Install curl or Python 3.6+; HTTP also supports Perl with IO::Socket::INET."
+    fi
+fi
+case "$transport" in
+    curl) command -v curl >/dev/null 2>&1 || die "curl not installed." ;;
+    perl)
+        have_perl || die "Perl or IO::Socket::INET not available."
+        case "$api_url" in http://*) ;; *) die "Perl fallback is HTTP-only; HTTPS requires curl or Python 3." ;; esac ;;
+    python3) have_python || die "Python 3.6+ with SSL and urllib required." ;;
+    *) die "CSV_HTTP_CLIENT must be auto, curl, perl or python3." ;;
+esac
+log "Using $transport upload transport."
+
+unset TWO_TASK LOCAL ORACLE_PDB_SID
+NLS_LANG=${NLS_LANG:-AMERICAN_AMERICA}
+NLS_LANG=${NLS_LANG%%.*}
+NLS_LANG="${NLS_LANG:-AMERICAN_AMERICA}.AL32UTF8"
+export NLS_LANG
+
+# POSIX mkdir, rather than nonstandard mktemp. Never reuse a directory.
+workdir=''
+attempt=0
+while [ "$attempt" -lt 100 ]; do
+    candidate="${TMPDIR:-/tmp}/oracle_collect.$$.$attempt"
+    if mkdir "$candidate" 2>/dev/null; then workdir=$candidate; break; fi
+    attempt=$((attempt + 1))
+done
+[ -n "$workdir" ] || die "Unable to create private temporary directory."
+trap 'rm -rf "$workdir"' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Portable timeout: supervise the SQL*Plus or HTTP client PID with sleep/kill.
+# Does not require GNU timeout. Return 124 on deadline expiry.
+run_limited() (
+    deadline=$1
+    shift
+    marker="$workdir/timed_out"
+    rm -f "$marker" || exit 1
+    "$@" &
+    child=$!
+    (
+        timer=''
+        trap '[ -z "$timer" ] || kill "$timer" 2>/dev/null; exit 0' HUP INT TERM
+        sleep "$deadline" &
+        timer=$!
+        wait "$timer" || exit 0
+        if kill -0 "$child" 2>/dev/null; then
+            : > "$marker"
+            kill -TERM "$child" 2>/dev/null || exit 0
+            sleep 5 &
+            timer=$!
+            wait "$timer" || exit 0
+            kill -KILL "$child" 2>/dev/null || :
+        fi
+    ) &
+    watchdog=$!
+    trap 'kill -TERM "$child" "$watchdog" 2>/dev/null; exit 1' HUP INT TERM
+    wait "$child"
+    result=$?
+    kill -TERM "$watchdog" 2>/dev/null || :
+    wait "$watchdog" 2>/dev/null || :
+    if [ -f "$marker" ]; then exit 124; fi
+    exit "$result"
+)
+
+# Prepare the oratab inventory; ignore identical duplicate entries and detect
+# conflicting homes before any query runs, using POSIX awk instead of arrays.
+inventory="$workdir/inventory"
+validated="$workdir/validated"
+: > "$inventory" || die "Cannot create inventory."
+failed=0
+skipped=0
+uploaded=0
+line_no=0
+while IFS= read -r line || [ -n "$line" ]; do
+    line_no=$((line_no + 1))
+    line=$(trim "$line")
+    case "$line" in ''|\#*) continue ;; esac
+    # Parse without a pipeline (which would lose counters in POSIX sh).
+    case "$line" in
+        *:*:*) sid=${line%%:*}; remainder=${line#*:}; home=${remainder%%:*}; flag=${remainder#*:} ;;
+        *) log "FAIL oratab line $line_no: invalid entry"; failed=$((failed+1)); continue ;;
+    esac
+    sid=$(trim "$sid")
+    home=$(trim "$home")
+    flag=$(trim "$flag")
+    case "$sid" in +*|-MGMTDB|\*) log "SKIP oratab line $line_no: non-database $sid"; continue ;; esac
+    if ! matches "$sid" '^[A-Za-z0-9][A-Za-z0-9_#$-]{0,63}$'; then
+        log "FAIL oratab line $line_no: invalid SID"; failed=$((failed+1)); continue
+    fi
+    case "$home" in /*) ;; *) log "FAIL $sid: invalid Oracle home"; failed=$((failed+1)); continue ;; esac
+    case "$flag" in ''|*:*) log "FAIL $sid: invalid startup flag"; failed=$((failed+1)); continue ;; esac
+    printf '%s:%s\n' "$sid" "$home" >> "$inventory" || die "Cannot write inventory."
+done < "$oratab"
+[ -s "$inventory" ] || die "No valid database entries in $oratab."
+awk -F: '
+    !($1 in homes) { homes[$1]=$2; order[++count]=$1; next }
+    homes[$1] != $2 { conflicts[$1]=1 }
+    END { for (i=1;i<=count;i++) {
+        sid=order[i]
+        if (sid in conflicts) print "CONFLICT:" sid ":" homes[sid]
+        else print "OK:" sid ":" homes[sid]
+    } }
+' "$inventory" > "$validated" || die "Cannot validate inventory."
+
+sql_error() { grep -Eq '^[[:space:]]*(SP2-|ORA-|TNS-|ERROR:)' "$1"; }
+
+# Perl HTTP/1.0 multipart uploader (core Perl modules only, plain HTTP).
+# The file is streamed with a Content-Length; no CSV contents read into shell.
+cat > "$workdir/upload.pl" <<'PERL' || die "Cannot create Perl transport."
+use strict;
+use warnings;
+use IO::Socket::INET;
+my ($url, $type, $mode, $source, $file) = @ARGV;
+$url =~ m{\Ahttp://([A-Za-z0-9.-]+)(?::([0-9]+))?(/[^\s\r\n#]*)\z}
+    or die "Perl transport requires a plain HTTP DNS/IPv4 URL without credentials\n";
+my ($host,$port,$path)=($1,$2 || 80,$3);
+open(my $fh, '<', $file) or die "CSV open: $!\n";
+binmode($fh);
+my $size = -s $fh;
+defined $size or die "CSV stat failed\n";
+my $boundary = sprintf('oracle-%x-%x-%x', time(), $$, int(rand(2147483647)));
+my $head = '';
+for my $pair (['upload_type',$type], ['mode',$mode], ['source_id',$source]) {
+    $head .= "--$boundary\r\nContent-Disposition: form-data; name=\"$pair->[0]\"\r\n\r\n$pair->[1]\r\n";
+}
+$head .= "--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$type.csv\"\r\nContent-Type: text/csv\r\n\r\n";
+my $tail = "\r\n--$boundary--\r\n";
+my $length = length($head) + $size + length($tail);
+my $sock = IO::Socket::INET->new(PeerAddr=>$host, PeerPort=>$port, Proto=>'tcp', Timeout=>15)
+    or die "HTTP connect failed: $!\n";
+binmode($sock);
+$sock->autoflush(1);
+$SIG{PIPE} = 'IGNORE';
+print $sock "POST $path HTTP/1.0\r\nHost: $host:$port\r\nContent-Type: multipart/form-data; boundary=$boundary\r\nContent-Length: $length\r\nConnection: close\r\n\r\n", $head
+    or die "HTTP write failed: $!\n";
+while (1) {
+    my $n = read($fh, my $buf, 65536);
+    defined $n or die "CSV read failed: $!\n";
+    last if $n == 0;
+    print $sock $buf or die "HTTP write failed: $!\n";
+}
+close($fh);
+print $sock $tail or die "HTTP write failed: $!\n";
+my $status = <$sock>;
+defined $status && $status =~ m{\AHTTP/1\.[01] ([0-9]{3}) } or die "Invalid or missing HTTP response\n";
+my $code = $1;
+while (defined(my $line = <$sock>)) { last if $line =~ /^\r?\n$/; }
+while (defined(my $line = <$sock>)) { print $line; }
+close($sock);
+if ($code < 200 || $code >= 300) { print STDERR "HTTP status $code\n"; exit 1; }
+exit 0;
+PERL
+
+# Python 3 standard-library fallback, using verified HTTPS by default.
+cat > "$workdir/upload.py" <<'PYTHON' || die "Cannot create Python transport."
+import sys, uuid, urllib.request, urllib.error
+url, kind, mode, source, file = sys.argv[1:]
+boundary = "oracle-" + uuid.uuid4().hex
+parts = []
+for name, value in [("upload_type", kind), ("mode", mode), ("source_id", source)]:
+    parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, name, value)).encode("ascii"))
+with open(file, "rb") as f:
+    parts.extend([("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s.csv\"\r\nContent-Type: text/csv\r\n\r\n" % (boundary, kind)).encode("ascii"), f.read(), ("\r\n--%s--\r\n" % boundary).encode("ascii")])
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+request = urllib.request.Request(url, data=b"".join(parts), headers={"Content-Type": "multipart/form-data; boundary=" + boundary}, method="POST")
+try:
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=15) as response:
+        if not 200 <= response.status < 300:
+            raise RuntimeError("HTTP status %s" % response.status)
+        sys.stdout.buffer.write(response.read())
+except (urllib.error.URLError, OSError, RuntimeError) as exc:
+    print("Upload failed: %s" % exc, file=sys.stderr)
+    sys.exit(1)
+PYTHON
+
+upload_csv() {
+    case "$transport" in
+        curl)
+            run_limited "$upload_timeout" curl --silent --show-error --fail \
+                --connect-timeout 15 --max-time "$upload_timeout" \
+                --form-string "upload_type=$upload_type" \
+                --form-string "mode=$mode" --form-string "source_id=$source_id" \
+                --form "file=@$csv_file;type=text/csv" "${api_url%/}/state" ;;
+        perl)
+            run_limited "$upload_timeout" perl "$workdir/upload.pl" "${api_url%/}/state" "$upload_type" "$mode" "$source_id" "$csv_file" ;;
+        python3)
+            run_limited "$upload_timeout" python3 "$workdir/upload.py" "${api_url%/}/state" "$upload_type" "$mode" "$source_id" "$csv_file" ;;
+    esac
+}
+
+# Subshell provides per-database variable isolation without non-POSIX local.
+collect_one() (
+    sid=$1; home=$2
+    ORACLE_SID=$sid
+    ORACLE_HOME=$home
+    PATH="$ORACLE_HOME/bin:$base_path"
+    export ORACLE_SID ORACLE_HOME PATH
+    case "$os" in
+        AIX) LIBPATH="$ORACLE_HOME/lib:/usr/lib:/lib"; export LIBPATH ;;
+        SunOS|Linux) LD_LIBRARY_PATH="$ORACLE_HOME/lib"; export LD_LIBRARY_PATH ;;
+    esac
+    source_id="${server}_${ORACLE_SID}"
+    sqlplus="$ORACLE_HOME/bin/sqlplus"
+    if [ ! -x "$sqlplus" ]; then
+        log "FAIL $source_id: SQL*Plus unavailable in $ORACLE_HOME"
+        return 1
+    fi
+    probe_file="$workdir/probe.sql"
+    probe_log="$workdir/probe.log"
+    sql_file="$workdir/collect.sql"
+    log_file="$workdir/sqlplus.log"
+    csv_file="$workdir/${upload_type}.csv"
+    rm -f "$csv_file" || return 1
+
+    cat > "$probe_file" <<'SQL' || return 1
+WHENEVER OSERROR EXIT FAILURE ROLLBACK
+WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+SET ECHO OFF
+SET FEEDBACK OFF
+SET VERIFY OFF
+SET HEADING OFF
+SET PAGESIZE 0
+SET LINESIZE 200
+SET TRIMSPOOL ON
+SET TERMOUT ON
+SET MARKUP CSV OFF
+SELECT 'OPEN_MODE=' || open_mode FROM v$database;
+EXIT SUCCESS ROLLBACK
+SQL
+    rc=0
+    run_limited "$probe_timeout" "$sqlplus" -L -s "$connection" @"$probe_file" >"$probe_log" 2>&1 </dev/null || rc=$?
+
+    # Only known unavailable-instance errors are skips; other failures count.
+    if grep -Eq 'ORA-(01034|27101|01507|01033)(:|[[:space:]])' "$probe_log"; then
+        log "SKIP $source_id: database offline, starting or not mounted"
+        return 2
+    fi
+    if [ "$rc" -ne 0 ] || sql_error "$probe_log"; then
+        cat "$probe_log" >&2
+        log "FAIL $source_id: open-mode check failed (exit $rc)"
+        return 1
+    fi
+
+    open_mode=$(sed -n 's/^[[:space:]]*OPEN_MODE=//p' "$probe_log")
+    open_mode=$(trim "$open_mode")
+    case "$open_mode" in
+        "READ WRITE"|"READ ONLY"|"READ ONLY WITH APPLY")
+            log "COLLECT $source_id: $open_mode (home=$ORACLE_HOME)" ;;
+        MOUNTED|MIGRATE)
+            log "SKIP $source_id: $open_mode"
+            return 2 ;;
+        *)
+            log "FAIL $source_id: unexpected or missing open_mode: '$open_mode'"
+            return 1 ;;
+    esac
+
+    # Guard again in the collection session, before executing the supplied SQL.
+    # A role/open-mode change between the probe and query cannot cause a
+    # deliberate collection against a mounted database.
+    cat > "$sql_file" <<EOF || return 1
+WHENEVER OSERROR EXIT FAILURE ROLLBACK
+WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+SET ECHO OFF
+SET VERIFY OFF
+SET FEEDBACK OFF
+SET HEADING ON
+SET DEFINE OFF
+SET SQLBLANKLINES ON
+SET TERMOUT ON
+DECLARE
+    l_mode VARCHAR2(30);
+BEGIN
+    SELECT open_mode INTO l_mode FROM v\$database;
+    IF l_mode NOT IN ('READ WRITE', 'READ ONLY', 'READ ONLY WITH APPLY') THEN
+        RAISE_APPLICATION_ERROR(-20001, 'COLLECTOR_DATABASE_NOT_OPEN');
+    END IF;
+END;
+/
+SET TERMOUT OFF
+SET MARKUP CSV ON DELIMITER , QUOTE ON
+SPOOL "$csv_file" REPLACE
+$query;
+SPOOL OFF
+SET TERMOUT ON
+PROMPT COLLECTION_COMPLETE
+EXIT SUCCESS ROLLBACK
+EOF
+    rc=0
+    run_limited "$query_timeout" "$sqlplus" -L -s "$connection" @"$sql_file" >"$log_file" 2>&1 </dev/null || rc=$?
     if grep -Eq 'ORA-20001: COLLECTOR_DATABASE_NOT_OPEN|ORA-(01034|27101|01507|01033)(:|[[:space:]])' "$log_file"; then
         log "SKIP $source_id: database became unavailable before collection completed"
         return 2
