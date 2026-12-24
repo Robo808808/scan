@@ -1,0 +1,257 @@
+Existing
+
+Oracle releases patches
+Download using AutoUpgrade      ↓
+Create gold ZIP      ↓
+Make ZIP available to DBAs     ↓
+DBAs schedule changes    ↓
+DBAs patch individual databases    ↓
+DBAs validate and close changes
+
+New
+Oracle releases patches   ↓
+Automated vulnerability assessment   ↓
+Build and validate gold image   ↓
+Publish approved immutable artifact   ↓
+Automatically stage Oracle homes   ↓
+Automated pre-patch health checks ↓
+Execute approved maintenance schedule↓
+Automated post-patch validation
+Update inventory and compliance records
+
+| Stage | Automated activity |
+|---|---|
+| 1 | Verify Data Guard Broker configuration health |
+| 2 | Verify backup recoverability and replication lag |
+| 3 | Prepare new Oracle homes across all participating servers |
+| 4 | Patch standby databases sequentially |
+| 5 | Verify redo transport and apply |
+| 6 | Perform controlled switchover to a patched standby |
+| 7 | Patch former primary |
+| 8 | Complete required SQL patching on the primary |
+| 9 | Validate database services, application connectivity and replication |
+| 10 | Verify or restore the intended FSFO configuration |
+
+              Oracle Security Advisories
+                         │
+                         ▼
+              Vulnerability Assessment
+                         │
+                         ▼
+               FastAPI Control Plane
+                 Inventory / Policy
+                         │
+           ┌─────────────┴─────────────┐
+           ▼                           ▼
+      Jenkins/GitLab              AWX / Scheduler
+      Image Pipeline                   │
+           │                           │
+           ▼                           ▼
+      Gold Image Repo          Controlled Execution
+                                       │
+                              ┌────────┴────────┐
+                              ▼                 ▼
+                          AutoUpgrade      Health Checks
+                              │                 │
+                              └────────┬────────┘
+                                       ▼
+                             Compliance Reporting
+        ↓
+DBA intervention for exceptions only
+
+
+| Existing approach | Proposed approach |
+|---|---|
+| Individual change approval | Approved standard change model |
+| DBA prepares patch instructions | Version-controlled workflow |
+| DBA manually schedules maintenance | Recurring maintenance policy |
+| DBA manually validates database | Automated validation gates |
+| DBA gathers screenshots and logs | Automatically generated audit evidence |
+| DBA executes every patch | DBA manages exceptions |
+| Compliance measured manually | Continuously updated inventory |
+
+
+| Ring | Target | Proposed timing |
+|---|---|---|
+| 0 | Dedicated engineering test databases | Days 1–3 |
+| 1 | Development databases | Days 3–5 |
+| 2 | Test and UAT databases | Days 5–10 |
+| 3 | Lower-criticality production | Days 10–15 |
+| 4 | Critical production | Days 15–25 |
+
+
+| Operating model | Annual patching events | Annual DBA effort |
+|---|---:|---:|
+| Traditional quarterly patching | 800 | 1,200 hours |
+| Traditional monthly patching | 2,400 | 3,600 hours |
+| Monthly automated patching, 10 minutes DBA effort per database | 2,400 | 400 hours |
+| Automated quarterly baseline plus targeted monthly patching* | 1,200 | 200 hours |
+
+Based on 200 databases with 90 minutes effort per database to patch.
+*Assumes 25% of databases require patching in each of the eight months between quarterly releases.
+
+Moving from traditional quarterly to traditional monthly patching could therefore increase the workload from approximately 
+150 to 450 eight-hour working days annually.
+
+Conversely, automation combined with risk-based assessment could deliver better security coverage than the original quarterly process 
+while consuming less engineering time.
+
+
+90 Day
+| Period | Deliverables |
+|---|---|
+| Days 1–15 | Establish patching effort baseline, inventory Oracle homes and define vulnerability assessment policy |
+| Days 16–30 | Automate gold image creation, testing, checksum verification and publication |
+| Days 31–45 | Automate target home staging and prerequisite checks |
+| Days 46–60 | Implement automated patching for non-production standalone databases |
+| Days 61–75 | Implement Data Guard maintenance orchestration and exception handling |
+| Days 76–90 | Introduce production deployment rings, standard changes and compliance reporting |
+| Parallel activity | Identify Oracle workloads suitable for PostgreSQL migration |
+
+| Metric | Proposed target |
+|---|---|
+| Gold image preparation | Fully automated |
+| Monthly vulnerability assessment | 100% estate coverage |
+| Target home staging | Fully automated |
+| Routine patch execution | At least 95% automated |
+| Compliance reporting | Fully automated |
+| DBA involvement | Exceptions and engineering improvements |
+| Quarterly RU compliance | 100%, excluding approved exceptions |
+
+automation eligibility standard
+
+| Classification | Description | Patching approach |
+|---|---|---|
+| Standard | Fully compliant configuration | Fully automated |
+| Supported variation | Known and tested configuration | Automated with additional parameters |
+| Non-standard | Unusual configuration requiring remediation | Assisted automation |
+| Unknown | Dependencies cannot be reliably established | Manual until remediated |
+
+
+| Component | Proposed standard |
+|---|---|
+| Oracle home | Immutable, version-specific directory |
+| `TNS_ADMIN` | Persistent directory outside Oracle home |
+| `listener.ora` | Centrally managed configuration |
+| `tnsnames.ora` | Persistent, version-controlled configuration |
+| `sqlnet.ora` | Standard security configuration |
+| TDE wallets | Persistent, secured external directory |
+| Startup configuration | Standardised OS service or Oracle Restart |
+| Environment variables | Consistent managed configuration |
+| Listener ownership | Explicitly defined |
+| Static listener entries | Generated from inventory where required |
+
+| Capability | Oracle 19c / 26ai | PostgreSQL | MySQL / MariaDB | MS SQL Server |
+|---|---|---|---|---|
+| Native OS package management | Not the standard RU/MRP patching mechanism | RPM/DEB | RPM/DEB | Microsoft Update, WSUS, RPM/DEB |
+| Integration with OS patching cycle | Requires separate orchestration | Native package integration | Native package integration | Native package integration |
+| Software distribution | Gold image or individual Oracle patch archives | Updated software packages | Updated software packages | CU/GDR installer or Linux packages |
+| Customer gold image preparation | Required if maintaining a custom gold image baseline | Not required | Not required | Not required |
+| New software home required | Yes, for recommended out-of-place patching | No | No | No |
+| Software home inventory management | Oracle central inventory | OS package inventory | OS package inventory | Windows installer or OS package inventory |
+| Dedicated patching utility | AutoUpgrade, OPatch, Datapatch | Standard package manager | Standard package manager | SQL Server installer or package manager |
+| Patch conflict resolution | Required where interim patches conflict | Package dependency resolution | Package dependency resolution | Servicing baseline and dependency checks |
+| Additional software installation storage | Full target home for out-of-place patching | Package staging space | Package staging space | Installer and temporary servicing space |
+| Obsolete software home cleanup | Required periodically | Not normally required | Not normally required | Not normally required |
+| Central software repository | Custom artifact repository or Oracle tooling | Standard package repository | Standard package repository | WSUS or package repository |
+
+Configuration management
+| Capability | Oracle 19c / 26ai | PostgreSQL | MySQL / MariaDB | MS SQL Server |
+|---|---|---|---|---|
+| Configuration migration during routine patching | Potentially required when switching homes | Not normally required | Not normally required | Not normally required |
+| Dedicated listener process | Yes | No | No | No separate core database listener process |
+| Listener software relocation | Potentially required | Not applicable | Not applicable | Not applicable |
+| Configuration tied to software installation path | Possible, unless explicitly separated | Generally independent | Generally independent | Installer-managed |
+| Environment variable changes | Potentially required | Not normally required | Not normally required | Not normally required |
+| Startup script modification | Potentially required | Normally unchanged | Normally unchanged | Normally unchanged |
+| Multiple software home discovery | Required where multiple homes exist | Version/package discovery | Version/package discovery | Instance and installation discovery |
+| Custom configuration reconciliation | Dependent on estate standards | Package configuration handling | Package configuration handling | Installer and instance configuration handling |
+| Database-to-software mapping | Explicit Oracle home association | Normally fixed service/package association | Normally fixed service/package association | Instance association managed by installer |
+
+Database patch execution
+| Capability | Oracle 19c / 26ai | PostgreSQL | MySQL / MariaDB | MS SQL Server |
+|---|---|---|---|---|
+| Database shutdown required | Normally, for conventional patching | Normally | Normally | Normally |
+| Binary installation | Prepare and switch Oracle home | Replace installed packages | Replace installed packages | Installer or package update |
+| Database dictionary updates | Datapatch where applicable | Generally not required for minor releases | MySQL startup-managed; MariaDB version dependent | Installer/engine-managed |
+| Individual database patch execution | SQL patching required for applicable databases | Generally not required | Generally not required as a separate per-database task | Generally installer-managed |
+| Pluggable database patch state | Must be considered | Not applicable | Not applicable | Not applicable |
+| Post-patch SQL validation | Binary and SQL patch consistency | Version and database health | Version, startup and system-table health | Build version and database health |
+| Additional database component patching | OJVM and other components where applicable | Extensions may require separate updates | Plugins may require separate updates | Optional features may require servicing |
+| Native patch rollback | Previous home and applicable database rollback procedure | Package rollback where supported | Version-dependent downgrade restrictions | Supported CU/GDR removal or package rollback |
+| Recovery fallback | Backup, restore point or recovery procedure | Backup/PITR | Backup/PITR | Backup/restore |
+
+HA and Service continuity
+| Capability | Oracle 19c / 26ai | PostgreSQL | MySQL / MariaDB | MS SQL Server |
+|---|---|---|---|---|
+| Rolling patching supported | Yes, for qualifying patches | Yes, subject to release compatibility | Yes, subject to cluster compatibility | Yes, with Always On |
+| HA technology | Data Guard / RAC | Streaming replication / Patroni / CNPG | InnoDB Cluster / Galera / replication | Always On Availability Groups / FCI |
+| Standby-first patching | Patch certification dependent | Recommended approach | Replica-first or node-by-node | Secondary-first |
+| Planned switchover | Data Guard Broker | HA manager or operator | Cluster manager or replication tooling | Availability Group failover |
+| Automated application reconnection | FAN / Application Continuity / TAC | Driver, pooler or application | Router, proxy or application | Driver and AG listener |
+| In-flight transaction replay | Native TAC with supported configurations | Application-dependent | Application-dependent | Application-dependent |
+| HA maintenance orchestration | AutoUpgrade / FPP / custom | Patroni / CNPG / custom | MySQL Shell / operator / Galera tooling | SQL Server and cluster tooling |
+| Separate cluster infrastructure patching | GI where installed | HA manager where installed | Cluster components where installed | Windows cluster or Pacemaker |
+
+Oraacle has a genuine advantage in application continuity. It would be unfair to assume that simpler binary patching in PostgreSQL automatically translates into equivalent application availability.
+
+However, rolling maintenance is not unique to Oracle. Microsoft explicitly supports rolling cumulative updates for Availability Groups, while PostgreSQL recommends patching standby servers first for minor updates. MariaDB Galera also supports rolling maintenance.
+
+Automation and compliance
+| Capability | Oracle 19c / 26ai | PostgreSQL | MySQL / MariaDB | MS SQL Server |
+|---|---|---|---|---|
+| Standard infrastructure patch tooling | Custom integration required | Native | Native | Native |
+| Software version discovery | OPatch and database queries | Package inventory and SQL | Package inventory and SQL | Installer inventory and SQL |
+| Security compliance validation | Binary and SQL patch inventories | Package and running version | Package and running version | Installed and running build |
+| Patch baseline definition | RU/MRP plus applicable interim patches | Approved minor release | Approved maintenance release | Approved CU/GDR baseline |
+| Automated artifact distribution | Oracle tooling or custom solution | Package repository | Package repository | WSUS or package repository |
+| Automated software installation | AutoUpgrade / FPP / OEM | Standard package automation | Standard package automation | Standard servicing automation |
+| Declarative container maintenance | Oracle operator or custom solution | CloudNativePG and other operators | MySQL/MariaDB operators | Available, deployment dependent |
+| Reliance on database-specific patch tooling | AutoUpgrade, OPatch, Datapatch | Generally none for minor updates | Generally none for binary updates | SQL Server servicing mechanisms |
+| Custom engineering requirements | Home, configuration and database lifecycle orchestration | Service and HA orchestration | Service and HA orchestration | Instance and HA orchestration |
+| Integration into enterprise vulnerability scanners | Oracle-specific patch assessment | Package and version assessment | Package and version assessment | Microsoft build and KB assessment |
+
+Comparison
+| Activity | Oracle | PostgreSQL | MySQL / MariaDB | MS SQL Server |
+|---|---|---|---|---|
+| Obtain vendor patch | Yes | Yes | Yes | Yes |
+| Build custom gold image | Typically for your deployment model | No | No | No |
+| Publish approved software | Yes | Yes | Yes | Yes |
+| Distribute complete new software home | Yes, out-of-place | No | No | No |
+| Install new parallel software home | Yes, out-of-place | No | No | No |
+| Identify database-to-home dependencies | Yes | Not normally | Not normally | Installer-managed |
+| Identify listener-to-home dependencies | Where applicable | No | No | No |
+| Stop database | Yes | Yes | Yes | Yes |
+| Migrate software-specific configuration | Where applicable | Not normally | Not normally | Not normally |
+| Update database startup configuration | Where applicable | No | No | No |
+| Relocate listener | Where applicable | No | No | No |
+| Install or activate updated binaries | Yes | Yes | Yes | Yes |
+| Start database | Yes | Yes | Yes | Yes |
+| Execute separate SQL patching phase | Where applicable | No | Not normally | Installer-managed |
+| Validate database and application health | Yes | Yes | Yes | Yes |
+| Verify binary and SQL patch consistency | Yes | No separate SQL patch inventory | No separate SQL patch inventory | Build validation |
+| Remove obsolete software home | Yes, periodically | No | No | No |
+
+Scoring
+| Score | Definition |
+|---:|---|
+| 1 | Standard infrastructure tooling; minimal database-specific processing |
+| 2 | Standard tooling with database-specific validation |
+| 3 | Dedicated database maintenance workflow |
+| 4 | Multiple database-specific tools and dependencies |
+| 5 | Complex software lifecycle, configuration migration and multiple validation stages |
+
+| Complexity category | Oracle | PostgreSQL | MySQL / MariaDB | MS SQL Server |
+|---|---:|---:|---:|---:|
+| Patch acquisition and preparation | 4 | 1 | 1 | 2 |
+| Software distribution | 5 | 1 | 1 | 2 |
+| Software installation | 5 | 1 | 1 | 2 |
+| Configuration management | 5 | 2 | 2 | 2 |
+| Database patch execution | 4 | 1 | 2 | 2 |
+| HA maintenance orchestration | 4 | 3 | 3 | 3 |
+| Rollback procedures | 3 | 2 | 3 | 2 |
+| Post-patch validation | 4 | 2 | 2 | 2 |
+| Compliance reporting | 4 | 2 | 2 | 2 |
+| OS maintenance integration | 5 | 1 | 1 | 1 |
+| **Total complexity score** | **43/50** | **16/50** | **18/50** | **20/50** |
+| **Complexity index** | **86%** | **32%** | **36%** | **40%** |
